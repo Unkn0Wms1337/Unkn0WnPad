@@ -1,4 +1,6 @@
-# XboxPad
+# Unkn0WnPad
+
+**Скачать:** [xboxpad.exe — последний релиз](https://github.com/Unkn0Wms1337/Unkn0WnPad/releases/latest)
 
 Превращает **любой подключённый геймпад** (Xbox, PlayStation, Switch Pro, HID-контроллеры)
 в **виртуальный Xbox 360 / XInput-контроллер**, который видят Windows и игры.
