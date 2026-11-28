@@ -98,6 +98,10 @@ pub fn run(control: Arc<Control>) -> ! {
     rotate_log();
     log("=== Unkn0WnPad запущен ===");
 
+    // Открываем HID-отчёты раньше WGI, иначе геймпады по Bluetooth
+    // перестают сообщать заряд.
+    crate::battery::start();
+
     let mut gilrs = loop {
         match Gilrs::new() {
             Ok(gilrs) => break gilrs,
@@ -213,16 +217,20 @@ fn session(
     let cfg = Config::load();
     let mut last_submit = Instant::now() - SUBMIT_INTERVAL;
 
-    // Заряд: WGI, а для DualShock/DualSense — ещё и HID-отчёты.
+    // Заряд: WGI, а для DualShock/DualSense — HID-сервис, запущенный
+    // ещё до инициализации WGI (иначе Windows отдаёт отчёт без батареи).
     let (vendor, product) = pad_ids(gilrs, id);
-    let watcher = crate::battery::Watcher::start(vendor, product);
+    let supported = matches!(
+        (vendor, product),
+        (Some(vendor), Some(product)) if crate::battery::is_supported(vendor, product)
+    );
 
     let wgi = pad_battery(gilrs, id).unwrap_or_default();
-    let mut battery = match (vendor, product) {
-        (Some(vendor), Some(product)) if crate::battery::is_supported(vendor, product) => {
-            crate::battery::read_once(vendor, product, 800).unwrap_or(wgi)
-        }
-        _ => wgi,
+    let mut battery = if supported {
+        let (vendor, product) = (vendor.unwrap_or(0), product.unwrap_or(0));
+        crate::battery::latest(vendor, product).unwrap_or(wgi)
+    } else {
+        wgi
     };
 
     let mut last_power_poll = Instant::now();
@@ -266,11 +274,11 @@ fn session(
         if last_power_poll.elapsed() >= POWER_POLL {
             last_power_poll = Instant::now();
 
-            let fresh = match (vendor, product) {
-                (Some(vendor), Some(product)) if crate::battery::is_supported(vendor, product) => {
-                    watcher.latest().or_else(|| pad_battery(gilrs, id))
-                }
-                _ => pad_battery(gilrs, id),
+            let fresh = if supported {
+                crate::battery::latest(vendor.unwrap_or(0), product.unwrap_or(0))
+                    .or_else(|| pad_battery(gilrs, id))
+            } else {
+                pad_battery(gilrs, id)
             };
 
             if let Some(fresh) = fresh {

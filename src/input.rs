@@ -230,15 +230,14 @@ impl Battery {
         self.percent
     }
 
-    /// Читает заряд через WGI, а для DualShock 4 / DualSense — напрямую
-    /// из HID-отчётов: Windows часто пишет про них просто «USB»,
-    /// хотя аккумулятор есть и его уровень известен.
+    /// Читает заряд через WGI, а для DualShock 4 / DualSense — из
+    /// HID-отчётов, которые фоновый сервис собирает с самого запуска.
     pub fn read_full(gamepad: &Gamepad<'_>) -> Self {
         let wgi = Self::read(gamepad);
 
         match (gamepad.vendor_id(), gamepad.product_id()) {
             (Some(vendor), Some(product)) if crate::battery::is_supported(vendor, product) => {
-                crate::battery::read_once(vendor, product, 800).unwrap_or(wgi)
+                crate::battery::latest(vendor, product).unwrap_or(wgi)
             }
             _ => wgi,
         }

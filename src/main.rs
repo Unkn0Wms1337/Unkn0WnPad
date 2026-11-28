@@ -50,6 +50,9 @@ fn launch() {
     // Автозапуск при входе в Windows (можно выключить в меню трея).
     autostart::apply(Config::load().autostart);
 
+    // Заряд читаем до WGI: иначе Bluetooth-геймпады не отдают батарею.
+    battery::start();
+
     match Gilrs::new() {
         Ok(mut gilrs) => {
             if !select::ensure(&mut gilrs) {
@@ -138,6 +141,8 @@ fn ensure_driver() -> bool {
 }
 
 fn list() {
+    battery::start();
+
     match Gilrs::new() {
         Ok(mut gilrs) => {
             select::warmup(&mut gilrs);
@@ -163,6 +168,8 @@ fn status() {
         .unwrap_or_else(|| "(нет)".to_owned());
 
     let mut pads = String::new();
+    battery::start();
+
     if let Ok(mut gilrs) = Gilrs::new() {
         select::warmup(&mut gilrs);
         let active = Config::load().last_pad;

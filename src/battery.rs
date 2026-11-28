@@ -1,15 +1,16 @@
 //! Заряд геймпадов, которые Windows не отдаёт через WGI.
 //!
-//! DualShock 4 и DualSense сообщают уровень батареи в HID-отчётах,
-//! но `IGameControllerBatteryInfo` для них часто возвращает ошибку.
-//! Здесь мы открываем HID-интерфейс геймпада и читаем один отчёт:
-//! Windows дублирует входные отчёты каждому открытому дескриптору,
-//! поэтому эмуляция ввода не страдает.
+//! DualShock 4 и DualSense сообщают уровень батареи в HID-отчётах.
+//! Windows открывает такой геймпад через WGI в «упрощённом» режиме,
+//! поэтому HID-дескриптор нужно открыть раньше WGI и держать открытым:
+//! тогда контроллер продолжает присылать полные отчёты с зарядом.
+//!
+//! Сервис запускается в самом начале работы программы, до `Gilrs::new()`,
+//! и читает отчёты в фоновых потоках.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
 
 use crate::input::{Battery, PowerKind};
 
@@ -19,9 +20,6 @@ const GENERIC_READ: u32 = 0x8000_0000;
 const FILE_SHARE_READ: u32 = 0x0000_0001;
 const FILE_SHARE_WRITE: u32 = 0x0000_0002;
 const OPEN_EXISTING: u32 = 3;
-const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
-const ERROR_IO_PENDING: u32 = 997;
-const WAIT_OBJECT_0: u32 = 0;
 const INVALID_HANDLE: isize = -1;
 
 /// GUID_DEVINTERFACE_HID.
@@ -55,20 +53,31 @@ struct SpDeviceInterfaceData {
 }
 
 #[repr(C)]
-struct Overlapped {
-    internal: usize,
-    internal_high: usize,
-    offset: u32,
-    offset_high: u32,
-    event: isize,
-}
-
-#[repr(C)]
 struct HidAttributes {
     size: u32,
     vendor_id: u16,
     product_id: u16,
     version: u16,
+}
+
+#[repr(C)]
+struct HidpCaps {
+    usage: u16,
+    usage_page: u16,
+    input_report_byte_length: u16,
+    output_report_byte_length: u16,
+    feature_report_byte_length: u16,
+    reserved: [u16; 17],
+    number_link_collection_nodes: u16,
+    number_input_button_caps: u16,
+    number_input_value_caps: u16,
+    number_input_data_indices: u16,
+    number_output_button_caps: u16,
+    number_output_value_caps: u16,
+    number_output_data_indices: u16,
+    number_feature_button_caps: u16,
+    number_feature_value_caps: u16,
+    number_feature_data_indices: u16,
 }
 
 #[link(name = "setupapi")]
@@ -100,6 +109,9 @@ unsafe extern "system" {
 #[link(name = "hid")]
 unsafe extern "system" {
     fn HidD_GetAttributes(handle: isize, attributes: *mut HidAttributes) -> i32;
+    fn HidD_GetPreparsedData(handle: isize, data: *mut isize) -> i32;
+    fn HidD_FreePreparsedData(data: isize) -> i32;
+    fn HidP_GetCaps(data: isize, caps: *mut HidpCaps) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -118,24 +130,9 @@ unsafe extern "system" {
         buffer: *mut c_void,
         size: u32,
         read: *mut u32,
-        overlapped: *mut Overlapped,
+        overlapped: *mut c_void,
     ) -> i32;
-    fn CreateEventW(
-        attributes: *const c_void,
-        manual_reset: i32,
-        initial_state: i32,
-        name: *const u16,
-    ) -> isize;
-    fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
-    fn GetOverlappedResult(
-        handle: isize,
-        overlapped: *mut Overlapped,
-        transferred: *mut u32,
-        wait: i32,
-    ) -> i32;
-    fn CancelIoEx(handle: isize, overlapped: *const Overlapped) -> i32;
     fn CloseHandle(handle: isize) -> i32;
-    fn GetLastError() -> u32;
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -144,12 +141,17 @@ fn wide(text: &str) -> Vec<u16> {
 
 fn family(vendor: u16, product: u16) -> Option<Family> {
     match (vendor, product) {
-        // DualShock 4 (включая клоны с этими VID/PID).
+        // DualShock 4 (включая совместимые геймпады с этими VID/PID).
         (0x054C, 0x05C4 | 0x09CC) => Some(Family::DualShock4),
         // DualSense и DualSense Edge.
         (0x054C, 0x0CE6 | 0x0DF2) => Some(Family::DualSense),
         _ => None,
     }
+}
+
+/// Есть ли для этой модели прямой HID-источник заряда.
+pub fn is_supported(vendor: u16, product: u16) -> bool {
+    family(vendor, product).is_some()
 }
 
 /// Все HID-интерфейсы, доступные системе.
@@ -228,8 +230,9 @@ fn hid_paths() -> Vec<String> {
     paths
 }
 
-/// Открывает устройство и, если VID/PID совпал, читает один входной отчёт.
-fn read_device(path: &str, vendor: u16, product: u16, timeout_ms: u32) -> Option<Vec<u8>> {
+/// Открывает HID-устройство и возвращает дескриптор, длину входного отчёта
+/// и VID/PID. `None`, если устройство открыть не удалось.
+fn open_input(path: &str) -> Option<(isize, usize, u16, u16)> {
     let path = wide(path);
 
     unsafe {
@@ -239,7 +242,7 @@ fn read_device(path: &str, vendor: u16, product: u16, timeout_ms: u32) -> Option
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             std::ptr::null(),
             OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
+            0,
             0,
         );
         if handle == INVALID_HANDLE {
@@ -248,100 +251,183 @@ fn read_device(path: &str, vendor: u16, product: u16, timeout_ms: u32) -> Option
 
         let mut attributes: HidAttributes = std::mem::zeroed();
         attributes.size = std::mem::size_of::<HidAttributes>() as u32;
-        let matched = HidD_GetAttributes(handle, &mut attributes) != 0
-            && attributes.vendor_id == vendor
-            && attributes.product_id == product;
-
-        if !matched {
+        if HidD_GetAttributes(handle, &mut attributes) == 0 {
             CloseHandle(handle);
             return None;
         }
 
-        let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
-        if event == 0 {
+        let mut preparsed = 0isize;
+        if HidD_GetPreparsedData(handle, &mut preparsed) == 0 {
             CloseHandle(handle);
             return None;
         }
 
-        let mut buffer = vec![0u8; 128];
-        let mut overlapped: Overlapped = std::mem::zeroed();
-        overlapped.event = event;
-        let mut read = 0u32;
+        let mut caps: HidpCaps = std::mem::zeroed();
+        let status = HidP_GetCaps(preparsed, &mut caps);
+        HidD_FreePreparsedData(preparsed);
 
-        let started = ReadFile(
+        if status < 0 || caps.input_report_byte_length == 0 {
+            CloseHandle(handle);
+            return None;
+        }
+
+        Some((
             handle,
-            buffer.as_mut_ptr().cast(),
-            buffer.len() as u32,
-            &mut read,
-            &mut overlapped,
-        );
-
-        let result = if started != 0 {
-            Some(read as usize)
-        } else if GetLastError() == ERROR_IO_PENDING {
-            if WaitForSingleObject(event, timeout_ms) == WAIT_OBJECT_0 {
-                let mut transferred = 0u32;
-                if GetOverlappedResult(handle, &mut overlapped, &mut transferred, 0) != 0 {
-                    Some(transferred as usize)
-                } else {
-                    None
-                }
-            } else {
-                CancelIoEx(handle, &overlapped);
-                None
-            }
-        } else {
-            None
-        };
-
-        CloseHandle(event);
-        CloseHandle(handle);
-
-        result
-            .filter(|len| *len > 0 && *len <= buffer.len())
-            .map(|len| buffer[..len].to_vec())
+            usize::from(caps.input_report_byte_length),
+            attributes.vendor_id,
+            attributes.product_id,
+        ))
     }
 }
 
-/// Есть ли для этой модели прямой HID-источник заряда.
-pub fn is_supported(vendor: u16, product: u16) -> bool {
-    family(vendor, product).is_some()
+struct Service {
+    started: bool,
+    opened: HashSet<String>,
+    latest: HashMap<(u16, u16), Battery>,
 }
 
-/// Один замер заряда. `None`, если геймпад не из известного семейства
-/// или не отдал отчёт за отведённое время.
-pub fn read_once(vendor: u16, product: u16, timeout_ms: u32) -> Option<Battery> {
-    let family = family(vendor, product)?;
+static SERVICE: LazyLock<Mutex<Service>> = LazyLock::new(|| {
+    Mutex::new(Service {
+        started: false,
+        opened: HashSet::new(),
+        latest: HashMap::new(),
+    })
+});
 
-    // Сначала USB-интерфейс, потом Bluetooth: порядок не важен,
-    // отвечает только реально подключённый.
-    for path in hid_paths() {
-        let Some(report) = read_device(&path, vendor, product, timeout_ms) else {
+/// Запускает чтение заряда. Вызывать до создания `Gilrs`: тогда Windows
+/// не успевает переключить геймпад в упрощённый режим без батареи.
+pub fn start() {
+    let mut service = match SERVICE.lock() {
+        Ok(service) => service,
+        Err(_) => return,
+    };
+
+    if service.started {
+        return;
+    }
+    service.started = true;
+    drop(service);
+
+    scan();
+
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            scan();
+        }
+    });
+}
+
+/// Последний известный заряд для модели геймпада.
+pub fn latest(vendor: u16, product: u16) -> Option<Battery> {
+    SERVICE
+        .lock()
+        .ok()
+        .and_then(|service| service.latest.get(&(vendor, product)).copied())
+}
+
+/// Ищет новые подключённые геймпады и запускает для них чтение.
+fn scan() {
+    let paths = hid_paths();
+
+    for path in paths {
+        let mut service = match SERVICE.lock() {
+            Ok(service) => service,
+            Err(_) => return,
+        };
+
+        if service.opened.contains(&path) {
+            continue;
+        }
+        service.opened.insert(path.clone());
+        drop(service);
+
+        let Some((handle, length, vendor, product)) = open_input(&path) else {
+            forget(&path);
             continue;
         };
 
-        if let Some(battery) = parse(family, &report) {
-            return Some(battery);
+        if family(vendor, product).is_none() {
+            unsafe { CloseHandle(handle) };
+            forget(&path);
+            continue;
+        }
+
+        let thread_path = path.clone();
+        std::thread::spawn(move || {
+            read_device(handle, length, vendor, product);
+            forget(&thread_path);
+        });
+    }
+}
+
+fn forget(path: &str) {
+    if let Ok(mut service) = SERVICE.lock() {
+        service.opened.remove(path);
+    }
+}
+
+/// Читает отчёты устройства, пока оно подключено.
+fn read_device(handle: isize, length: usize, vendor: u16, product: u16) {
+    let mut buffer = vec![0u8; length.max(64)];
+    let mut last: Option<Battery> = None;
+
+    loop {
+        let mut read = 0u32;
+        let ok = unsafe {
+            ReadFile(
+                handle,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+
+        if ok == 0 || read == 0 {
+            break;
+        }
+
+        let report = &buffer[..usize::try_from(read).unwrap_or(0).min(buffer.len())];
+        let Some(battery) = parse(vendor, product, report) else {
+            continue;
+        };
+        if Some(battery) == last {
+            continue;
+        }
+        last = Some(battery);
+
+        if let Ok(mut service) = SERVICE.lock() {
+            service.latest.insert((vendor, product), battery);
         }
     }
 
-    None
+    unsafe { CloseHandle(handle) };
 }
 
-fn parse(family: Family, report: &[u8]) -> Option<Battery> {
+fn parse(vendor: u16, product: u16, report: &[u8]) -> Option<Battery> {
+    let family = family(vendor, product)?;
     let report_id = *report.first()?;
 
     match family {
         Family::DualShock4 => {
             // 0x01 — USB, 0x11 — Bluetooth; батарея в 30-м байте.
-            if !matches!(report_id, 0x01 | 0x11) || report.len() <= 30 {
-                return None;
+            if report_id == 0x01 && report.len() > 30 {
+                return ds4_battery(report[30]);
             }
 
-            let raw = report[30];
-            let level = raw & 0x0F;
-            let charging = raw & 0x10 != 0;
-            Some(build(level, charging, false))
+            // Некоторые геймпады в Bluetooth-режиме добавляют два байта
+            // после идентификатора отчёта: тогда заряд лежит в 32-м байте.
+            if matches!(report_id, 0x11..=0x19) && report.len() > 30 {
+                if let Some(battery) = ds4_battery(report[30]) {
+                    return Some(battery);
+                }
+                if report.len() > 32 {
+                    return ds4_battery(report[32]);
+                }
+            }
+
+            None
         }
         Family::DualSense => {
             // 0x01 — USB, 0x31 — Bluetooth; батарея в 53-м байте.
@@ -362,6 +448,21 @@ fn parse(family: Family, report: &[u8]) -> Option<Battery> {
     }
 }
 
+/// DualShock 4: младшие 4 бита — уровень 0..10, бит 0x10 — идёт зарядка.
+fn ds4_battery(raw: u8) -> Option<Battery> {
+    let level = raw & 0x0F;
+
+    // 0 — «нет данных»: так выглядит пустой отчёт без батареи.
+    if raw == 0 || level > 10 {
+        return None;
+    }
+
+    let charging = raw & 0x10 != 0;
+    let charged = level == 10 && !charging;
+
+    Some(build(level, charging, charged))
+}
+
 /// Уровень у DualShock/DualSense задан числом 0..10.
 fn build(level: u8, charging: bool, charged: bool) -> Battery {
     let percent = (u16::from(level.min(10)) * 10 + 5).min(100) as u8;
@@ -377,58 +478,5 @@ fn build(level: u8, charging: bool, charged: bool) -> Battery {
     Battery {
         kind,
         percent: Some(percent),
-    }
-}
-
-/// Фоновое обновление заряда, чтобы не тормозить цикл эмуляции.
-pub struct Watcher {
-    stop: Arc<AtomicBool>,
-    latest: Arc<Mutex<Option<Battery>>>,
-}
-
-impl Watcher {
-    pub fn start(vendor: Option<u16>, product: Option<u16>) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let latest = Arc::new(Mutex::new(None));
-
-        let (Some(vendor), Some(product)) = (vendor, product) else {
-            return Self { stop, latest };
-        };
-        if family(vendor, product).is_none() {
-            return Self { stop, latest };
-        }
-
-        let thread_stop = Arc::clone(&stop);
-        let thread_latest = Arc::clone(&latest);
-
-        std::thread::spawn(move || {
-            while !thread_stop.load(Ordering::Relaxed) {
-                if let Some(battery) = read_once(vendor, product, 400) {
-                    if let Ok(mut slot) = thread_latest.lock() {
-                        *slot = Some(battery);
-                    }
-                }
-
-                // Спим короткими шагами, чтобы быстро остановиться.
-                for _ in 0..20 {
-                    if thread_stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
-        });
-
-        Self { stop, latest }
-    }
-
-    pub fn latest(&self) -> Option<Battery> {
-        self.latest.lock().ok().and_then(|slot| *slot)
-    }
-}
-
-impl Drop for Watcher {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
     }
 }
