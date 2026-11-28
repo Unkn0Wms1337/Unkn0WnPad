@@ -21,7 +21,7 @@ fn wide(text: &str) -> Vec<u16> {
 
 fn show(text: &str, flags: u32) -> i32 {
     let text = wide(text);
-    let caption = wide("XboxPad");
+    let caption = wide("Unkn0WnPad");
     unsafe { MessageBoxW(0, text.as_ptr(), caption.as_ptr(), flags | MB_TOPMOST) }
 }
 

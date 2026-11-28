@@ -3,7 +3,6 @@
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-
 pub enum Action {
     /// Выбрать геймпад заново.
     Select,
@@ -20,11 +19,15 @@ pub enum Action {
 static HANDLER: Mutex<Option<Box<dyn Fn(Action) + Send>>> = Mutex::new(None);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static HWND: AtomicIsize = AtomicIsize::new(0);
+static LAST_TIP: Mutex<String> = Mutex::new(String::new());
 
 const TRAY_ID: u32 = 1;
+const TIMER_ID: usize = 1;
+const TIMER_MS: u32 = 2000;
 const WM_APP: u32 = 0x8000;
 const TRAY_MSG: u32 = WM_APP + 1;
 const WM_DESTROY: u32 = 0x0002;
+const WM_TIMER: u32 = 0x0113;
 const WM_CONTEXTMENU: u32 = 0x007B;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONUP: u32 = 0x0205;
@@ -36,8 +39,13 @@ const NIM_DELETE: u32 = 2;
 const NIF_MESSAGE: u32 = 1;
 const NIF_ICON: u32 = 2;
 const NIF_TIP: u32 = 4;
+const NIF_INFO: u32 = 0x0010;
+
+const NIIF_WARNING: u32 = 0x0002;
 
 const MF_STRING: u32 = 0;
+const MF_GRAYED: u32 = 0x0001;
+const MF_DISABLED: u32 = 0x0002;
 const MF_CHECKED: u32 = 0x0008;
 const MF_SEPARATOR: u32 = 0x0800;
 const TPM_RIGHTBUTTON: u32 = 0x0002;
@@ -143,6 +151,8 @@ unsafe extern "system" {
     ) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn SetTimer(hwnd: isize, id: usize, timeout: u32, proc: *const c_void) -> usize;
+    fn KillTimer(hwnd: isize, id: usize) -> i32;
     fn LoadIconW(instance: isize, name: *const u16) -> isize;
     fn LoadImageW(
         instance: isize,
@@ -252,12 +262,17 @@ where
             crate::ui::error("Не удалось показать иконку в трее.");
         }
 
+        // Раз в две секунды обновляем подсказку: геймпад мог смениться,
+        // а заряд — измениться.
+        SetTimer(hwnd, TIMER_ID, TIMER_MS, std::ptr::null());
+
         let mut msg: Msg = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
+        KillTimer(hwnd, TIMER_ID);
         Shell_NotifyIconW(NIM_DELETE, &data);
         DestroyWindow(hwnd);
     }
@@ -265,30 +280,87 @@ where
     std::process::exit(0);
 }
 
-fn fill_tip(data: &mut NotifyIconDataW) {
-    let state = if ENABLED.load(Ordering::Relaxed) {
-        "XboxPad — эмуляция включена"
-    } else {
-        "XboxPad — эмуляция выключена"
+/// Короткая подсказка у иконки: имя геймпада и заряд.
+fn tip_text() -> String {
+    let status = crate::engine::status();
+
+    let body = match &status.name {
+        Some(name) => format!("Unkn0WnPad — {name}: {}", status.battery.short()),
+        None => "Unkn0WnPad — геймпад не найден".to_owned(),
     };
 
+    if ENABLED.load(Ordering::Relaxed) {
+        body
+    } else {
+        format!("{body} · эмуляция выключена")
+    }
+}
+
+fn fill_tip(data: &mut NotifyIconDataW) {
+    let text = tip_text();
+
     data.tip = [0; 128];
-    for (slot, ch) in data.tip.iter_mut().zip(state.encode_utf16()) {
+    for (slot, ch) in data.tip.iter_mut().zip(text.encode_utf16()) {
         *slot = ch;
+    }
+
+    if let Ok(mut last) = LAST_TIP.lock() {
+        *last = text;
+    }
+}
+
+/// Обновляет подсказку, только если она реально изменилась.
+fn refresh_tip() {
+    let hwnd = HWND.load(Ordering::Relaxed);
+    if hwnd == 0 {
+        return;
+    }
+
+    let text = tip_text();
+    {
+        let Ok(mut last) = LAST_TIP.lock() else {
+            return;
+        };
+        if *last == text {
+            return;
+        }
+        *last = text.clone();
+    }
+
+    let mut data = icon_data(hwnd);
+    for (slot, ch) in data.tip.iter_mut().zip(text.encode_utf16()) {
+        *slot = ch;
+    }
+
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &data);
     }
 }
 
 /// Обновляет галочку в меню и подсказку у иконки.
 pub fn set_enabled(value: bool) {
     ENABLED.store(value, Ordering::Relaxed);
+    refresh_tip();
+}
 
+/// Всплывающее уведомление у иконки (например, «низкий заряд»).
+pub fn notify(title: &str, text: &str) {
     let hwnd = HWND.load(Ordering::Relaxed);
     if hwnd == 0 {
         return;
     }
 
     let mut data = icon_data(hwnd);
-    fill_tip(&mut data);
+    data.flags = NIF_INFO | NIF_ICON;
+    data.info_flags = NIIF_WARNING;
+
+    for (slot, ch) in data.info.iter_mut().zip(text.encode_utf16()) {
+        *slot = ch;
+    }
+    for (slot, ch) in data.info_title.iter_mut().zip(title.encode_utf16()) {
+        *slot = ch;
+    }
+
     unsafe {
         Shell_NotifyIconW(NIM_MODIFY, &data);
     }
@@ -311,6 +383,11 @@ unsafe extern "system" fn window_proc(
         return 0;
     }
 
+    if msg == WM_TIMER {
+        refresh_tip();
+        return 0;
+    }
+
     if msg == WM_DESTROY {
         unsafe { PostQuitMessage(0) };
         return 0;
@@ -322,6 +399,31 @@ unsafe extern "system" fn window_proc(
 unsafe fn show_menu(hwnd: isize) {
     unsafe {
         let menu = CreatePopupMenu();
+
+        // Информационные строки: имя геймпада и заряд. Не нажимаются.
+        let status = crate::engine::status();
+        let pad_line = match &status.name {
+            Some(name) => format!("Геймпад: {name}"),
+            None => "Геймпад не найден".to_owned(),
+        };
+        let pad_wide = wide(&pad_line);
+        AppendMenuW(
+            menu,
+            MF_STRING | MF_DISABLED | MF_GRAYED,
+            100,
+            pad_wide.as_ptr(),
+        );
+
+        let battery_line = status.battery.menu_line();
+        let battery_wide = wide(&battery_line);
+        AppendMenuW(
+            menu,
+            MF_STRING | MF_DISABLED | MF_GRAYED,
+            101,
+            battery_wide.as_ptr(),
+        );
+
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
 
         let select = wide("Выбрать геймпад…");
         AppendMenuW(menu, MF_STRING, 1, select.as_ptr());

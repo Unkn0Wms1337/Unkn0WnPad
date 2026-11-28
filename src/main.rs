@@ -16,6 +16,7 @@ mod single;
 mod tray;
 mod ui;
 mod autostart;
+mod battery;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -161,8 +162,35 @@ fn status() {
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "(нет)".to_owned());
 
+    let mut pads = String::new();
+    if let Ok(mut gilrs) = Gilrs::new() {
+        select::warmup(&mut gilrs);
+        let active = Config::load().last_pad;
+
+        for (_, gamepad) in gilrs.gamepads() {
+            if !gamepad.is_connected() {
+                continue;
+            }
+            let mark = if active.as_deref() == Some(gamepad.name()) {
+                " (активный)"
+            } else {
+                ""
+            };
+            pads.push_str(&format!(
+                "\n• {}{}: {}",
+                gamepad.name(),
+                mark,
+                input::Battery::read_full(&gamepad).describe()
+            ));
+        }
+    }
+
+    if pads.is_empty() {
+        pads.push_str("\n• геймпады не найдены");
+    }
+
     ui::info(&format!(
-        "XboxPad: {running}\nСлужба ViGEmBus: {bus}\nЖурнал: {log}"
+        "Unkn0WnPad: {running}\nСлужба ViGEmBus: {bus}\nГеймпады:{pads}\nЖурнал: {log}"
     ));
 }
 

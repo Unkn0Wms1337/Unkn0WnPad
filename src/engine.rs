@@ -4,18 +4,51 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use gilrs::{EventType, Gilrs};
 use vigem_client::{Client, Error as VigemError, TargetId, Xbox360Wired};
 
 use crate::config::{self, Config};
-use crate::input::PadState;
+use crate::input::{Battery, PadState, PowerKind};
 
 const SUBMIT_INTERVAL: Duration = Duration::from_millis(8);
 const LOG_MAX_BYTES: u64 = 1_000_000;
 const IDLE_POLL: Duration = Duration::from_millis(200);
+/// Как часто перечитывать заряд батареи.
+const POWER_POLL: Duration = Duration::from_secs(2);
+
+/// Что программа знает о текущем геймпаде. Читает трей для меню и подсказки.
+#[derive(Clone, Debug, Default)]
+pub struct Status {
+    pub name: Option<String>,
+    pub battery: Battery,
+    pub active: bool,
+}
+
+static STATUS: LazyLock<Mutex<Status>> = LazyLock::new(|| Mutex::new(Status::default()));
+
+/// Снимок текущего состояния геймпада.
+pub fn status() -> Status {
+    STATUS.lock().map(|status| status.clone()).unwrap_or_default()
+}
+
+fn publish(name: Option<&str>, battery: Battery, active: bool) {
+    if let Ok(mut status) = STATUS.lock() {
+        status.name = name.map(str::to_owned);
+        status.battery = battery;
+        status.active = active;
+    }
+}
+
+fn set_active(active: bool) {
+    if let Ok(mut status) = STATUS.lock() {
+        status.active = active;
+    }
+}
 
 /// Состояние, которым управляет трей.
 pub struct Control {
@@ -63,7 +96,7 @@ impl Control {
 /// Основной цикл. Работает вечно, переподключается сам.
 pub fn run(control: Arc<Control>) -> ! {
     rotate_log();
-    log("=== XboxPad запущен ===");
+    log("=== Unkn0WnPad запущен ===");
 
     let mut gilrs = loop {
         match Gilrs::new() {
@@ -96,22 +129,26 @@ pub fn run(control: Arc<Control>) -> ! {
         }
 
         if !control.enabled() {
+            set_active(false);
             std::thread::sleep(IDLE_POLL);
             continue;
         }
 
         let generation = control.generation();
         let Some((id, name)) = pick_pad(&mut gilrs, &control) else {
+            publish(None, Battery::default(), false);
             continue;
         };
 
         log(format!("Активный геймпад: «{name}»"));
 
-        match session(&mut gilrs, id, &control, generation) {
+        match session(&mut gilrs, id, &name, &control, generation) {
             Ok(Some(reason)) => log(reason),
             Ok(None) => {}
             Err(reason) => log(format!("Ошибка: {reason}")),
         }
+
+        set_active(false);
     }
 }
 
@@ -154,6 +191,7 @@ fn pick_pad(gilrs: &mut Gilrs, control: &Control) -> Option<(usize, String)> {
 fn session(
     gilrs: &mut Gilrs,
     id: usize,
+    name: &str,
     control: &Control,
     generation: u64,
 ) -> Result<Option<String>, String> {
@@ -175,9 +213,28 @@ fn session(
     let cfg = Config::load();
     let mut last_submit = Instant::now() - SUBMIT_INTERVAL;
 
+    // Заряд: WGI, а для DualShock/DualSense — ещё и HID-отчёты.
+    let (vendor, product) = pad_ids(gilrs, id);
+    let watcher = crate::battery::Watcher::start(vendor, product);
+
+    let wgi = pad_battery(gilrs, id).unwrap_or_default();
+    let mut battery = match (vendor, product) {
+        (Some(vendor), Some(product)) if crate::battery::is_supported(vendor, product) => {
+            crate::battery::read_once(vendor, product, 800).unwrap_or(wgi)
+        }
+        _ => wgi,
+    };
+
+    let mut last_power_poll = Instant::now();
+    let mut low_battery_warned = false;
+
+    log(format!("Питание геймпада: {}", battery.describe()));
+    publish(Some(name), battery, true);
+
     loop {
         if !control.enabled() || control.generation() != generation {
             let _ = target.unplug();
+            publish(Some(name), battery, false);
             return Ok(None);
         }
 
@@ -195,6 +252,7 @@ fn session(
                         && matches!(event.event, EventType::Disconnected)
                     {
                         let _ = target.unplug();
+                        publish(Some(name), battery, false);
                         return Ok(Some(
                             "Геймпад отключён, ждём повторного подключения".to_owned(),
                         ));
@@ -204,8 +262,49 @@ fn session(
             }
         }
 
+        // Периодически обновляем заряд и предупреждаем о низком уровне.
+        if last_power_poll.elapsed() >= POWER_POLL {
+            last_power_poll = Instant::now();
+
+            let fresh = match (vendor, product) {
+                (Some(vendor), Some(product)) if crate::battery::is_supported(vendor, product) => {
+                    watcher.latest().or_else(|| pad_battery(gilrs, id))
+                }
+                _ => pad_battery(gilrs, id),
+            };
+
+            if let Some(fresh) = fresh {
+                if fresh != battery {
+                    if battery_changed(&battery, &fresh) {
+                        log(format!("Заряд геймпада: {}", fresh.describe()));
+                    }
+
+                    if matches!(fresh.kind, PowerKind::Discharging)
+                        && !low_battery_warned
+                        && fresh.percent().is_some_and(|level| level <= 20)
+                    {
+                        low_battery_warned = true;
+                        let level = fresh.percent().unwrap_or(0);
+                        crate::tray::notify(
+                            "Низкий заряд геймпада",
+                            &format!("{name}: осталось {level}%"),
+                        );
+                    }
+
+                    if !matches!(fresh.kind, PowerKind::Discharging) {
+                        low_battery_warned = false;
+                    }
+
+                    battery = fresh;
+                }
+
+                publish(Some(name), battery, true);
+            }
+        }
+
         let Some(state) = sample_state(gilrs, id, &cfg) else {
             let _ = target.unplug();
+            publish(Some(name), battery, false);
             return Ok(Some(
                 "Геймпад отключён, ждём повторного подключения".to_owned(),
             ));
@@ -217,11 +316,40 @@ fn session(
                 Err(VigemError::TargetNotReady) => {}
                 Err(err) => {
                     let _ = target.unplug();
+                    publish(Some(name), battery, false);
                     return Err(format!("Ошибка виртуального геймпада: {err}"));
                 }
             }
         }
     }
+}
+
+/// Пишем в журнал не каждое колебание, а смену состояния или шаг в 10%.
+fn battery_changed(old: &Battery, new: &Battery) -> bool {
+    if old.kind != new.kind {
+        return true;
+    }
+
+    match (old.percent(), new.percent()) {
+        (Some(a), Some(b)) => a.abs_diff(b) >= 10,
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
+fn pad_battery(gilrs: &Gilrs, id: usize) -> Option<Battery> {
+    gilrs
+        .gamepads()
+        .find(|(gamepad_id, _)| usize::from(*gamepad_id) == id)
+        .map(|(_, gamepad)| Battery::read(&gamepad))
+}
+
+fn pad_ids(gilrs: &Gilrs, id: usize) -> (Option<u16>, Option<u16>) {
+    gilrs
+        .gamepads()
+        .find(|(gamepad_id, _)| usize::from(*gamepad_id) == id)
+        .map(|(_, gamepad)| (gamepad.vendor_id(), gamepad.product_id()))
+        .unwrap_or((None, None))
 }
 
 fn sample_state(gilrs: &Gilrs, id: usize, cfg: &Config) -> Option<PadState> {

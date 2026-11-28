@@ -64,8 +64,11 @@ fn ask(pads: &[PadInfo]) -> bool {
             _ => "----:----".to_owned(),
         };
         let text = format!(
-            "Использовать этот геймпад?\n\n{}\n{}, {}, {}\n\n«Нет» — следующий, «Отмена» — закрыть.",
-            pad.name, hardware, pad.mapping, pad.power
+            "Использовать этот геймпад?\n\n{}\n{}, {}\n{}\n\n«Нет» — следующий, «Отмена» — закрыть.",
+            pad.name,
+            hardware,
+            pad.mapping,
+            pad.battery.describe()
         );
 
         match ui::ask(&text) {
@@ -109,7 +112,19 @@ pub fn list_text(gilrs: &Gilrs) -> String {
         } else {
             ""
         };
-        text.push_str(&format!("{}) {}{}\n", index + 1, pad.name, mark));
+        let hardware = match (pad.vendor, pad.product) {
+            (Some(vendor), Some(product)) => format!("{vendor:04X}:{product:04X}"),
+            _ => "----:----".to_owned(),
+        };
+        text.push_str(&format!(
+            "{}) {}{}\n   {}, {}\n   {}\n\n",
+            index + 1,
+            pad.name,
+            mark,
+            hardware,
+            pad.mapping,
+            pad.battery.describe()
+        ));
     }
 
     text

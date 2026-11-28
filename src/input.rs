@@ -146,24 +146,117 @@ fn apply_deadzone(x: f32, y: f32, deadzone: f32) -> (f32, f32) {
     (x * scaled, y * scaled)
 }
 
+/// Источник питания / состояние батареи геймпада.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PowerKind {
+    /// Бэкенд не сообщает ничего.
+    #[default]
+    Unknown,
+    /// Проводное подключение, батареи нет.
+    Wired,
+    /// Идёт зарядка.
+    Charging,
+    /// Работает от батареи.
+    Discharging,
+    /// Батарея полностью заряжена.
+    Charged,
+}
+
+/// Заряд геймпада в удобном для интерфейса виде.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Battery {
+    pub kind: PowerKind,
+    pub percent: Option<u8>,
+}
+
+impl Battery {
+    /// Читает состояние питания через gilrs (Windows: WGI battery report).
+    pub fn read(gamepad: &Gamepad<'_>) -> Self {
+        let (kind, percent) = match gamepad.power_info() {
+            PowerInfo::Unknown => (PowerKind::Unknown, None),
+            PowerInfo::Wired => (PowerKind::Wired, None),
+            PowerInfo::Charging(level) => (PowerKind::Charging, Some(level.min(100))),
+            PowerInfo::Discharging(level) => (PowerKind::Discharging, Some(level.min(100))),
+            PowerInfo::Charged => (PowerKind::Charged, Some(100)),
+        };
+
+        Self { kind, percent }
+    }
+
+    /// Короткая подпись: «85%», «85% (заряжается)», «USB», «нет данных».
+    pub fn short(&self) -> String {
+        match self.kind {
+            PowerKind::Wired => "USB".to_owned(),
+            PowerKind::Charging => match self.percent {
+                Some(level) => format!("{level}% (заряжается)"),
+                None => "заряжается".to_owned(),
+            },
+            PowerKind::Discharging => match self.percent {
+                Some(level) => format!("{level}%"),
+                None => "от батареи".to_owned(),
+            },
+            PowerKind::Charged => "100% (заряжен)".to_owned(),
+            PowerKind::Unknown => "нет данных".to_owned(),
+        }
+    }
+
+    /// Подробное описание для диалогов и журнала.
+    pub fn describe(&self) -> String {
+        match self.kind {
+            PowerKind::Wired => "питание от USB, батарея не требуется".to_owned(),
+            PowerKind::Charging => match self.percent {
+                Some(level) => format!("заряд {level}%, заряжается"),
+                None => "заряжается".to_owned(),
+            },
+            PowerKind::Discharging => match self.percent {
+                Some(level) => format!("заряд {level}%, разряжается"),
+                None => "работает от батареи".to_owned(),
+            },
+            PowerKind::Charged => "аккумулятор заряжен (100%)".to_owned(),
+            PowerKind::Unknown => "уровень заряда недоступен".to_owned(),
+        }
+    }
+
+    /// Строка для меню трея.
+    pub fn menu_line(&self) -> String {
+        match self.kind {
+            PowerKind::Wired => "Питание: USB, без батареи".to_owned(),
+            _ => format!("Заряд: {}", self.short()),
+        }
+    }
+
+    /// Уровень заряда, если он известен.
+    pub fn percent(&self) -> Option<u8> {
+        self.percent
+    }
+
+    /// Читает заряд через WGI, а для DualShock 4 / DualSense — напрямую
+    /// из HID-отчётов: Windows часто пишет про них просто «USB»,
+    /// хотя аккумулятор есть и его уровень известен.
+    pub fn read_full(gamepad: &Gamepad<'_>) -> Self {
+        let wgi = Self::read(gamepad);
+
+        match (gamepad.vendor_id(), gamepad.product_id()) {
+            (Some(vendor), Some(product)) if crate::battery::is_supported(vendor, product) => {
+                crate::battery::read_once(vendor, product, 800).unwrap_or(wgi)
+            }
+            _ => wgi,
+        }
+    }
+}
+
+
+/// Описание подключённого геймпада (для выбора и `--list`).
 #[derive(Clone, Debug)]
 pub struct PadInfo {
     pub name: String,
     pub vendor: Option<u16>,
     pub product: Option<u16>,
     pub mapping: String,
-    pub power: String,
+    pub battery: Battery,
 }
 
 pub fn pad_info(gamepad: &Gamepad<'_>) -> PadInfo {
-    let power = match gamepad.power_info() {
-        PowerInfo::Unknown => "неизвестно".to_owned(),
-        PowerInfo::Wired => "провод".to_owned(),
-        PowerInfo::Discharging(level) => format!("батарея {level}%"),
-        PowerInfo::Charging(level) => format!("заряжается {level}%"),
-        PowerInfo::Charged => "заряжен".to_owned(),
-    };
-
     let mapping = match gamepad.mapping_source() {
         gilrs::MappingSource::SdlMappings => "SDL-маппинг",
         gilrs::MappingSource::Driver => "драйвер",
@@ -175,6 +268,6 @@ pub fn pad_info(gamepad: &Gamepad<'_>) -> PadInfo {
         vendor: gamepad.vendor_id(),
         product: gamepad.product_id(),
         mapping: mapping.to_owned(),
-        power,
+        battery: Battery::read_full(gamepad),
     }
 }
