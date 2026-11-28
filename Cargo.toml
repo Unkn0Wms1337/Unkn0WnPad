@@ -1,8 +1,10 @@
 ﻿[package]
 name = "xboxpad"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 description = "Эмулятор: физический геймпад -> виртуальный Xbox 360 (XInput). Работает в трее"
+license = "MIT"
+repository = "https://github.com/Unkn0Wms1337/Unkn0WnPad"
 
 [dependencies]
 gilrs = "0.11.2"
