@@ -283,7 +283,8 @@ fn open_input(path: &str) -> Option<(isize, usize, u16, u16)> {
 struct Service {
     started: bool,
     opened: HashSet<String>,
-    latest: HashMap<(u16, u16), Battery>,
+    /// Ключ — (VID, PID, приблизительное ли значение).
+    latest: HashMap<(u16, u16, bool), Battery>,
 }
 
 static SERVICE: LazyLock<Mutex<Service>> = LazyLock::new(|| {
@@ -318,12 +319,16 @@ pub fn start() {
     });
 }
 
-/// Последний известный заряд для модели геймпада.
+/// Последний известный заряд для модели геймпада. Если геймпад подключён
+/// и по USB, и по Bluetooth, точное USB-значение важнее приблизительного.
 pub fn latest(vendor: u16, product: u16) -> Option<Battery> {
-    SERVICE
-        .lock()
-        .ok()
-        .and_then(|service| service.latest.get(&(vendor, product)).copied())
+    let service = SERVICE.lock().ok()?;
+
+    service
+        .latest
+        .get(&(vendor, product, false))
+        .or_else(|| service.latest.get(&(vendor, product, true)))
+        .copied()
 }
 
 /// Ищет новые подключённые геймпады и запускает для них чтение.
@@ -398,8 +403,19 @@ fn read_device(handle: isize, length: usize, vendor: u16, product: u16) {
         last = Some(battery);
 
         if let Ok(mut service) = SERVICE.lock() {
-            service.latest.insert((vendor, product), battery);
+            service
+                .latest
+                .insert((vendor, product, battery.approximate), battery);
         }
+    }
+
+    // Устройство отключилось: убираем его показание.
+    if let Some(battery) = last
+        && let Ok(mut service) = SERVICE.lock()
+    {
+        service
+            .latest
+            .remove(&(vendor, product, battery.approximate));
     }
 
     unsafe { CloseHandle(handle) };
@@ -413,17 +429,17 @@ fn parse(vendor: u16, product: u16, report: &[u8]) -> Option<Battery> {
         Family::DualShock4 => {
             // 0x01 — USB, 0x11 — Bluetooth; батарея в 30-м байте.
             if report_id == 0x01 && report.len() > 30 {
-                return ds4_battery(report[30]);
+                return ds4_battery(report[30], false);
             }
 
             // Некоторые геймпады в Bluetooth-режиме добавляют два байта
             // после идентификатора отчёта: тогда заряд лежит в 32-м байте.
             if matches!(report_id, 0x11..=0x19) && report.len() > 30 {
-                if let Some(battery) = ds4_battery(report[30]) {
+                if let Some(battery) = ds4_battery(report[30], true) {
                     return Some(battery);
                 }
                 if report.len() > 32 {
-                    return ds4_battery(report[32]);
+                    return ds4_battery(report[32], true);
                 }
             }
 
@@ -438,18 +454,19 @@ fn parse(vendor: u16, product: u16, report: &[u8]) -> Option<Battery> {
             let raw = report[53];
             let level = raw & 0x0F;
             let status = raw >> 4;
+            let approximate = report_id == 0x31;
 
             Some(match status {
-                0x02 => build(level, false, true),
-                0x01 => build(level, true, false),
-                _ => build(level, false, false),
+                0x02 => build(level, false, true, approximate),
+                0x01 => build(level, true, false, approximate),
+                _ => build(level, false, false, approximate),
             })
         }
     }
 }
 
 /// DualShock 4: младшие 4 бита — уровень 0..10, бит 0x10 — идёт зарядка.
-fn ds4_battery(raw: u8) -> Option<Battery> {
+fn ds4_battery(raw: u8, approximate: bool) -> Option<Battery> {
     let level = raw & 0x0F;
 
     // 0 — «нет данных»: так выглядит пустой отчёт без батареи.
@@ -460,11 +477,11 @@ fn ds4_battery(raw: u8) -> Option<Battery> {
     let charging = raw & 0x10 != 0;
     let charged = level == 10 && !charging;
 
-    Some(build(level, charging, charged))
+    Some(build(level, charging, charged, approximate))
 }
 
 /// Уровень у DualShock/DualSense задан числом 0..10.
-fn build(level: u8, charging: bool, charged: bool) -> Battery {
+fn build(level: u8, charging: bool, charged: bool, approximate: bool) -> Battery {
     let percent = (u16::from(level.min(10)) * 10 + 5).min(100) as u8;
 
     let kind = if charged {
@@ -478,5 +495,6 @@ fn build(level: u8, charging: bool, charged: bool) -> Battery {
     Battery {
         kind,
         percent: Some(percent),
+        approximate,
     }
 }

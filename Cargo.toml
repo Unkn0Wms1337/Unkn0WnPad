@@ -1,6 +1,6 @@
 ﻿[package]
 name = "xboxpad"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 description = "Эмулятор: физический геймпад -> виртуальный Xbox 360 (XInput). Работает в трее"
 

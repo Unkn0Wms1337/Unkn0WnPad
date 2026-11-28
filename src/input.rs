@@ -167,6 +167,8 @@ pub enum PowerKind {
 pub struct Battery {
     pub kind: PowerKind,
     pub percent: Option<u8>,
+    /// Значение приблизительное (например, по Bluetooth).
+    pub approximate: bool,
 }
 
 impl Battery {
@@ -180,7 +182,26 @@ impl Battery {
             PowerInfo::Charged => (PowerKind::Charged, Some(100)),
         };
 
-        Self { kind, percent }
+        // Проценты WGI приходят только от беспроводных геймпадов.
+        let approximate = matches!(
+            kind,
+            PowerKind::Charging | PowerKind::Discharging | PowerKind::Charged
+        );
+
+        Self {
+            kind,
+            percent,
+            approximate,
+        }
+    }
+
+    /// «85%» или «~85%» — тильда, если уровень приблизительный.
+    fn level(&self, level: u8) -> String {
+        if self.approximate && self.kind != PowerKind::Charged {
+            format!("~{level}%")
+        } else {
+            format!("{level}%")
+        }
     }
 
     /// Короткая подпись: «85%», «85% (заряжается)», «USB», «нет данных».
@@ -188,11 +209,11 @@ impl Battery {
         match self.kind {
             PowerKind::Wired => "USB".to_owned(),
             PowerKind::Charging => match self.percent {
-                Some(level) => format!("{level}% (заряжается)"),
+                Some(level) => format!("{} (заряжается)", self.level(level)),
                 None => "заряжается".to_owned(),
             },
             PowerKind::Discharging => match self.percent {
-                Some(level) => format!("{level}%"),
+                Some(level) => self.level(level),
                 None => "от батареи".to_owned(),
             },
             PowerKind::Charged => "100% (заряжен)".to_owned(),
@@ -205,11 +226,11 @@ impl Battery {
         match self.kind {
             PowerKind::Wired => "питание от USB, батарея не требуется".to_owned(),
             PowerKind::Charging => match self.percent {
-                Some(level) => format!("заряд {level}%, заряжается"),
+                Some(level) => format!("заряд {}, заряжается", self.level(level)),
                 None => "заряжается".to_owned(),
             },
             PowerKind::Discharging => match self.percent {
-                Some(level) => format!("заряд {level}%, разряжается"),
+                Some(level) => format!("заряд {}, разряжается", self.level(level)),
                 None => "работает от батареи".to_owned(),
             },
             PowerKind::Charged => "аккумулятор заряжен (100%)".to_owned(),
